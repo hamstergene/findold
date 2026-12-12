@@ -1,10 +1,12 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"math"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +25,7 @@ const (
 type Options struct {
 	Dir       string
 	MinAge    int // days
+	KeepMin   int // this many most recent items are never old
 	Verbosity int // 0 quiet, 1 normal, 2 verbose
 	Action    Action
 	MoveTo    string   // destination for Move, relative to Dir
@@ -79,19 +82,69 @@ func findOld(env Env, opts Options) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	// Items are ranked from the same examination that decides what to do with them, so the disk is
+	// scanned only once. Without ranking, each item is examined right before it is acted on, so that
+	// it has little time to change in between.
+	examined := f.rank(names)
 	found := false
 	for _, name := range names {
-		if f.ignoredNames[name] {
+		it, ok := examined[name]
+		if !ok {
+			it = f.examine(name)
+		}
+		if it == nil {
 			continue
 		}
-		path := pyJoin(opts.Dir, name)
-		old, err := f.process(name, path)
+		old, err := f.process(it)
 		found = found || old
 		if err != nil && opts.Verbosity >= 1 {
-			fmt.Fprintf(f.Stderr, "%s : %v\n", path, err)
+			fmt.Fprintf(f.Stderr, "%s : %v\n", it.path, err)
 		}
 	}
 	return found, nil
+}
+
+// item is an entry directly inside the scanned directory, as seen by examine.
+type item struct {
+	name, path string
+	id         fileID  // identity of the item, or of its target if it is a symlink
+	isDir      bool    // false for symlinks to directories: those are removed, not their targets
+	notOwned   bool    // left alone, unless running as root
+	age        float64 // days since the item was last touched
+	kept       bool    // among the opts.KeepMin most recent items, so never old
+	err        error   // why the item couldn't be examined; it is left alone then
+}
+
+// rank examines all the items in advance and marks the opts.KeepMin most recently touched ones as kept.
+// It returns the examined items by name, or nil if KeepMin is 0 and there is nothing to rank.
+// Items that are not owned or fail to be examined are left alone anyway, so they don't count toward
+// KeepMin. Names of one file, such as a symlink and its target or hard links, count as one item and
+// are kept together.
+func (f *finder) rank(names []string) map[string]*item {
+	if f.opts.KeepMin == 0 {
+		return nil
+	}
+	items := map[string]*item{}
+	var ranked []*item
+	for _, name := range names {
+		it := f.examine(name)
+		items[name] = it
+		if it != nil && it.err == nil && !it.notOwned {
+			ranked = append(ranked, it)
+		}
+	}
+	// Ties are broken by name, later names first, so that the result is predictable.
+	slices.SortFunc(ranked, func(a, b *item) int {
+		return cmp.Or(cmp.Compare(a.age, b.age), cmp.Compare(b.name, a.name))
+	})
+	keptIDs := map[fileID]bool{}
+	for _, it := range ranked {
+		if !keptIDs[it.id] && len(keptIDs) < f.opts.KeepMin {
+			keptIDs[it.id] = true
+		}
+		it.kept = keptIDs[it.id]
+	}
+	return items
 }
 
 func (f *finder) ignore(name, path string) {
@@ -114,55 +167,82 @@ func containingItem(p string) string {
 	return first
 }
 
-// process handles a single item and reports whether it is old.
-func (f *finder) process(name, path string) (bool, error) {
+// examine collects what is needed to decide on the item with the given name. It returns nil if the item is ignored.
+func (f *finder) examine(name string) *item {
+	if f.ignoredNames[name] {
+		return nil
+	}
+	path := pyJoin(f.opts.Dir, name)
+	it := &item{name: name, path: path}
 	link, err := f.FS.Lstat(path)
 	if err != nil {
-		return false, err
+		it.err = err
+		return it
 	}
+	it.isDir = link.IsDir
 	fi := f.resolve(path, link)
-	if f.ignoredIDs[fileID{fi.Dev, fi.Ino}] {
-		return false, nil
+	it.id = fileID{fi.Dev, fi.Ino}
+	if f.ignoredIDs[it.id] {
+		return nil
 	}
 	if f.Uid != 0 && fi.Uid != f.Uid {
-		if f.opts.Dry {
-			f.printf("# ignored (not owned): %s", path)
-		} else if f.opts.Verbosity >= 2 {
-			f.printf("-1 %s -- not owned", path)
-		}
-		return false, nil
+		it.notOwned = true
+		return it
 	}
-
 	t, err := f.touchTime(path, fi)
 	if err != nil {
-		return false, err
+		it.err = err
+		return it
 	}
-	age := days(f.Now, t)
-	if age < float64(f.opts.MinAge) {
-		if f.opts.Verbosity >= 2 {
-			if f.opts.Dry {
-				f.printf("# skip (age=%d) %s", int(age), path)
-			} else {
-				f.printf("%s %s", formatAge(age), path)
-			}
+	it.age = days(f.Now, t)
+	return it
+}
+
+// process handles a single examined item and reports whether it is old.
+func (f *finder) process(it *item) (bool, error) {
+	switch {
+	case it.err != nil:
+		return false, it.err
+	case it.notOwned:
+		if f.opts.Dry {
+			f.printf("# ignored (not owned): %s", it.path)
+		} else if f.opts.Verbosity >= 2 {
+			f.printf("-1 %s -- not owned", it.path)
 		}
+		return false, nil
+	case it.age < float64(f.opts.MinAge):
+		f.printRecent(it, "skip", "")
+		return false, nil
+	case it.kept:
+		f.printRecent(it, "keep", " -- kept")
 		return false, nil
 	}
 
 	switch f.opts.Action {
 	case Delete:
-		// link.IsDir is false for symlinks to directories: those are removed, not their targets.
-		return true, f.delete(path, link.IsDir, age)
+		return true, f.delete(it.path, it.isDir, it.age)
 	case Move:
-		return true, f.move(name, path, age)
+		return true, f.move(it.name, it.path, it.age)
 	}
 	switch f.opts.Verbosity {
 	case 1:
-		f.printf("%s", path)
+		f.printf("%s", it.path)
 	case 2:
-		f.printf("%s %s -- OLD", formatAge(age), path)
+		f.printf("%s %s -- OLD", formatAge(it.age), it.path)
 	}
 	return true, nil
+}
+
+// printRecent tells in verbose mode that an item is left alone because it is recent. The dry run
+// prints a comment starting with dryWord, and a real run prints the age, the path and suffix.
+func (f *finder) printRecent(it *item, dryWord, suffix string) {
+	switch {
+	case f.opts.Verbosity < 2:
+	case f.opts.Dry:
+		f.printf("# %s (age=%d) %s", dryWord, int(it.age), it.path)
+	default:
+		f.printf("%s %s%s", formatAge(it.age), it.path, suffix)
+	}
 }
 
 // resolve returns the metadata an item is judged by: that of its target if it is a symlink,

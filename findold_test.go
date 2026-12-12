@@ -126,6 +126,120 @@ func TestAgeThreshold(t *testing.T) {
 	expect(t, runMem(m, "/d", "-a", "-1"), result{0, lines("/d/almost7", "/d/exactly7", "/d/future", "/d/now"), ""})
 }
 
+// versionsTree has several downloaded versions of an app, none of them recent.
+func versionsTree() *memFS {
+	m := newMemFS()
+	m.dir("/d", ago(100))
+	m.file("/d/app-1.0.dmg", ago(90))
+	m.file("/d/app-1.1.dmg", ago(60))
+	m.file("/d/app-1.2.dmg", ago(40))
+	return m
+}
+
+func TestKeepMin(t *testing.T) {
+	m := versionsTree()
+	expect(t, runMem(m, "/d", "-a", "30", "-k", "0"), result{0, lines("/d/app-1.0.dmg", "/d/app-1.1.dmg", "/d/app-1.2.dmg"), ""})
+	expect(t, runMem(m, "/d", "-a", "30", "-k", "1"), result{0, lines("/d/app-1.0.dmg", "/d/app-1.1.dmg"), ""})
+	expect(t, runMem(m, "/d", "-a", "30", "-k", "3"), result{1, "", ""})
+	expect(t, runMem(m, "/d", "-a", "30", "-k", "10"), result{1, "", ""})
+
+	// Recent items count too.
+	m.file("/d/app-1.3.dmg", ago(5))
+	expect(t, runMem(m, "/d", "-a", "30", "-k", "1"), result{0, lines("/d/app-1.0.dmg", "/d/app-1.1.dmg", "/d/app-1.2.dmg"), ""})
+	expect(t, runMem(m, "/d", "-a", "30", "-k", "2", "-d"), result{0, lines("/d/app-1.0.dmg", "/d/app-1.1.dmg"), ""})
+	expectGone(t, m, "/d/app-1.0.dmg", "/d/app-1.1.dmg")
+	expectExist(t, m, "/d/app-1.2.dmg", "/d/app-1.3.dmg")
+}
+
+func TestKeepMinVerbose(t *testing.T) {
+	m := versionsTree()
+	m.file("/d/app-1.3.dmg", ago(5))
+	expect(t, runMem(m, "/d", "-a", "30", "-k", "2", "-v"), result{0, lines(
+		"90.0 /d/app-1.0.dmg -- OLD",
+		"60.0 /d/app-1.1.dmg -- OLD",
+		"40.0 /d/app-1.2.dmg -- kept",
+		"5.0 /d/app-1.3.dmg",
+	), ""})
+	expect(t, runMem(m, "/d", "-a", "30", "-k", "2", "-d", "-n", "-v"), result{0, lines(
+		"rm /d/app-1.0.dmg",
+		"rm /d/app-1.1.dmg",
+		"# keep (age=40) /d/app-1.2.dmg",
+		"# skip (age=5) /d/app-1.3.dmg",
+	), ""})
+	expect(t, runMem(m, "/d", "-a", "30", "-k", "2", "-d", "-n"), result{0, lines("rm /d/app-1.0.dmg", "rm /d/app-1.1.dmg"), ""})
+	expectExist(t, m, "/d/app-1.0.dmg", "/d/app-1.1.dmg")
+}
+
+// TestKeepMinUnranked checks that items left alone for other reasons don't count toward the items to keep.
+func TestKeepMinUnranked(t *testing.T) {
+	m := versionsTree()
+	m.file("/d/.DS_Store", ago(1))
+	m.file("/d/excluded", ago(1))
+	m.file("/d/theirs", ago(1)).uid = 0
+	m.dir("/d/locked", ago(1))
+	m.fail("readdir", "/d/locked", syscall.EACCES)
+	m.dir("/d/P", ago(1))
+	expect(t, runMem(m, "/d", "-a", "30", "-k", "1", "-x", "excluded", "-m", "P"), result{0, lines(
+		"/d/app-1.0.dmg -> /d/P/app-1.0.dmg",
+		"/d/app-1.1.dmg -> /d/P/app-1.1.dmg",
+	), lines("/d/locked : readdir /d/locked: permission denied")})
+	expectExist(t, m, "/d/app-1.2.dmg", "/d/theirs", "/d/locked")
+
+	// Each item is examined only once: one that fails then is left alone, even if it could be examined later.
+	m = versionsTree()
+	m.dir("/d/flaky", ago(50))
+	m.failOnce("readdir", "/d/flaky", syscall.EIO)
+	expect(t, runMem(m, "/d", "-a", "30", "-k", "1", "-d"), result{0, lines("/d/app-1.0.dmg", "/d/app-1.1.dmg"),
+		lines("/d/flaky : readdir /d/flaky: input/output error")})
+	expectExist(t, m, "/d/flaky", "/d/app-1.2.dmg")
+
+	// root owns everything, so other users' items count.
+	m = versionsTree()
+	m.file("/d/theirs", ago(50)).uid = 0
+	expect(t, runAs(m, 0, "/d", "-a", "30", "-k", "2"), result{0, lines("/d/app-1.0.dmg", "/d/app-1.1.dmg"), ""})
+}
+
+func TestKeepMinSameFile(t *testing.T) {
+	// Names of one file count as one item and are kept together.
+	m := versionsTree()
+	m.link("/d/latest", "app-1.2.dmg", ago(1)) // judged by its target
+	m.hardlink("/d/app-1.2-copy.dmg", "/d/app-1.2.dmg")
+	expect(t, runMem(m, "/d", "-a", "30", "-k", "2", "-d"), result{0, lines("/d/app-1.0.dmg"), ""})
+	expectExist(t, m, "/d/app-1.1.dmg", "/d/app-1.2.dmg", "/d/app-1.2-copy.dmg", "/d/latest")
+	expect(t, runMem(m, "/d", "-a", "30", "-k", "1", "-d"), result{0, lines("/d/app-1.1.dmg"), ""})
+	expectExist(t, m, "/d/app-1.2.dmg", "/d/app-1.2-copy.dmg", "/d/latest")
+}
+
+// TestExaminationOrder checks when items are examined. Without --keep-min, each item is examined right
+// before it is acted on, so after the items before it are acted on. With --keep-min, all items are
+// examined once, before any is acted on.
+func TestExaminationOrder(t *testing.T) {
+	tree := func() *memFS {
+		m := newMemFS()
+		m.file("/d/a", ago(10))
+		m.link("/d/b", "a", ago(1)) // judged by a while it exists, then by its own time
+		m.file("/d/c", ago(2))
+		return m
+	}
+	m := tree()
+	expect(t, runMem(m, "/d", "-a", "5", "-d"), result{0, lines("/d/a"), ""})
+	expectExist(t, m, "/d/b", "/d/c")
+
+	m = tree()
+	expect(t, runMem(m, "/d", "-a", "5", "-k", "1", "-d"), result{0, lines("/d/a", "/d/b"), ""})
+	expectExist(t, m, "/d/c")
+}
+
+func TestKeepMinTies(t *testing.T) {
+	// Items touched at the same time are ranked by name: later names are kept.
+	m := newMemFS()
+	m.file("/d/a", ago(10))
+	m.file("/d/c", ago(10))
+	m.file("/d/b", ago(10))
+	m.file("/d/z", ago(20))
+	expect(t, runMem(m, "/d", "-k", "2"), result{0, lines("/d/a", "/d/z"), ""})
+}
+
 func TestExclude(t *testing.T) {
 	m := newMemFS()
 	m.file("/d/a", ago(10))

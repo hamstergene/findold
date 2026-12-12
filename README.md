@@ -21,8 +21,8 @@ As a result, the `Downloads` folder only contains the files downloaded recently,
 
 ## Usage
 
-    usage: findold [-h] [-a AGE] [-v | -q] [-d | -m MOVE_TO] [-x EXCLUDE] [-n]
-                   [--version]
+    usage: findold [-h] [-a AGE] [-k KEEP_MIN] [-v | -q] [-d | -m MOVE_TO]
+                   [-x EXCLUDE] [-n] [--version]
                    directory
 
     positional arguments:
@@ -32,6 +32,9 @@ As a result, the `Downloads` folder only contains the files downloaded recently,
       -h, --help            show this help message and exit
       -a AGE, --age AGE     minimum age in days to be considered unused (default 7
                             days)
+      -k KEEP_MIN, --keep-min KEEP_MIN
+                            the KEEP_MIN most recent items are never considered
+                            unused (default 0)
       -v, --verbose         print file names (default when neither -d nor -m
                             specified)
       -q, --quiet           silently ignore errors
@@ -48,6 +51,12 @@ As a result, the `Downloads` folder only contains the files downloaded recently,
       --version             show program's version number and exit
 
 Only the items directly inside `directory` are considered; a directory is moved or deleted as a whole. Finder's `.DS_Store` and `.localized` files are always ignored, and so are items not owned by the current user (unless running as root).
+
+With `--keep-min N`, the N items with the most recent times are never unused, whatever their age. Use it when the folder must not become empty, for example a folder of downloaded installers. This command deletes the installers that are older than 30 days, but always keeps the 2 newest ones:
+
+    findold ~/Installers --age 30 --keep-min 2 --delete
+
+Ignored items and items that the program cannot examine do not count toward N. Different names of one file, for example a symbolic link and its target, count as one item and are kept together. If several items have the same time, the program keeps the items whose names sort last.
 
 Moved items never overwrite anything: if the destination already has an item with the same name, a numeric suffix is appended (`name_1`, `name_2`, ...).
 

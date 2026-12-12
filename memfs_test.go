@@ -14,6 +14,7 @@ type memFS struct {
 	nodes    map[string]*memNode // by clean path
 	lastIno  uint64
 	failures map[string]error // injected errors by "Op path"
+	once     map[string]bool  // injected errors that happen only once
 	now      time.Time        // touch time of directories created by MkdirAll
 }
 
@@ -26,7 +27,7 @@ type memNode struct {
 }
 
 func newMemFS() *memFS {
-	m := &memFS{nodes: map[string]*memNode{}, failures: map[string]error{}, now: testNow}
+	m := &memFS{nodes: map[string]*memNode{}, failures: map[string]error{}, once: map[string]bool{}, now: testNow}
 	m.nodes["/"] = m.newNode(true, "", time.Unix(0, 0))
 	return m
 }
@@ -59,8 +60,18 @@ func (m *memFS) hardlink(p, existing string) { m.add(p, m.nodes[existing]) }
 
 func (m *memFS) fail(op, p string, err error) { m.failures[op+" "+p] = err }
 
+// failOnce is like fail, but only the first attempt fails.
+func (m *memFS) failOnce(op, p string, err error) {
+	m.fail(op, p, err)
+	m.once[op+" "+p] = true
+}
+
 func (m *memFS) check(op, p string) error {
-	if err := m.failures[op+" "+p]; err != nil {
+	key := op + " " + p
+	if err := m.failures[key]; err != nil {
+		if m.once[key] {
+			delete(m.failures, key)
+		}
 		return &fs.PathError{Op: op, Path: p, Err: err}
 	}
 	return nil

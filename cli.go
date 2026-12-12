@@ -8,12 +8,12 @@ import (
 	"strings"
 )
 
-const version = "1.2.0"
+const version = "1.3.0"
 
 // The command line mimics the Python argparse-based original, including its help text and error messages.
 
-const usage = `usage: findold [-h] [-a AGE] [-v | -q] [-d | -m MOVE_TO] [-x EXCLUDE] [-n]
-               [--version]
+const usage = `usage: findold [-h] [-a AGE] [-k KEEP_MIN] [-v | -q] [-d | -m MOVE_TO]
+               [-x EXCLUDE] [-n] [--version]
                directory
 `
 
@@ -25,6 +25,9 @@ options:
   -h, --help            show this help message and exit
   -a AGE, --age AGE     minimum age in days to be considered unused (default 7
                         days)
+  -k KEEP_MIN, --keep-min KEEP_MIN
+                        the KEEP_MIN most recent items are never considered
+                        unused (default 0)
   -v, --verbose         print file names (default when neither -d nor -m
                         specified)
   -q, --quiet           silently ignore errors
@@ -64,6 +67,7 @@ func (d *optDef) name() string {
 var optDefs = []*optDef{
 	{short: "-h", long: []string{"--help"}},
 	{short: "-a", long: []string{"--age"}, metavar: "AGE"},
+	{short: "-k", long: []string{"--keep-min"}, metavar: "KEEP_MIN"},
 	{short: "-v", long: []string{"--verbose"}, group: 1},
 	{short: "-q", long: []string{"--quiet"}, group: 1},
 	{short: "-d", long: []string{"--delete"}, group: 2},
@@ -133,6 +137,12 @@ func parseArgs(args []string) (Options, error) {
 				return fmt.Errorf("argument %s: invalid int value: '%s'", d.name(), value)
 			}
 			opts.MinAge = n
+		case "--keep-min":
+			n, err := strconv.Atoi(strings.TrimSpace(value))
+			if err != nil || n < 0 {
+				return fmt.Errorf("argument %s: invalid non-negative int value: '%s'", d.name(), value)
+			}
+			opts.KeepMin = n
 		case "--verbose":
 			verbose = true
 		case "--quiet":

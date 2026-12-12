@@ -36,6 +36,10 @@ func TestParseArgs(t *testing.T) {
 		{[]string{"dir", "--age", " +3 "}, def(func(o *Options) { o.MinAge = 3 })},
 		{[]string{"dir", "-a", "-3"}, def(func(o *Options) { o.MinAge = -3 })},
 		{[]string{"dir", "-a", "1", "-a", "2"}, def(func(o *Options) { o.MinAge = 2 })},
+		{[]string{"dir", "-k", "2"}, def(func(o *Options) { o.KeepMin = 2 })},
+		{[]string{"dir", "-k0"}, def(nil)},
+		{[]string{"dir", "--keep-min= 3 "}, def(func(o *Options) { o.KeepMin = 3 })},
+		{[]string{"dir", "--k", "1"}, def(func(o *Options) { o.KeepMin = 1 })},
 		{[]string{"dir", "--move", "-"}, def(func(o *Options) { o.Action, o.MoveTo = Move, "-" })},
 		{[]string{"dir", "-m", "a=b"}, def(func(o *Options) { o.Action, o.MoveTo = Move, "a=b" })},
 		{[]string{"dir", "--move=a=b"}, def(func(o *Options) { o.Action, o.MoveTo = Move, "a=b" })},
@@ -44,6 +48,7 @@ func TestParseArgs(t *testing.T) {
 		// clusters
 		{[]string{"-qd", "dir"}, def(func(o *Options) { o.Verbosity, o.Action = 0, Delete })},
 		{[]string{"-qna14", "dir"}, def(func(o *Options) { o.Verbosity, o.Dry, o.MinAge = 0, true, 14 })},
+		{[]string{"-qk2", "dir"}, def(func(o *Options) { o.Verbosity, o.KeepMin = 0, 2 })},
 		{[]string{"-qm", "P", "dir"}, def(func(o *Options) { o.Verbosity, o.Action, o.MoveTo = 0, Move, "P" })},
 		{[]string{"-qmP=Q", "dir"}, def(func(o *Options) { o.Verbosity, o.Action, o.MoveTo = 0, Move, "P=Q" })},
 
@@ -60,6 +65,7 @@ func TestParseArgs(t *testing.T) {
 			o.MinAge, o.Verbosity, o.Action, o.Exclude, o.Dry = 3, 2, Delete, []string{"x"}, true
 		})},
 		{[]string{"dir", "--dry-r", "--mo", "P"}, def(func(o *Options) { o.Dry, o.Action, o.MoveTo = true, Move, "P" })},
+		{[]string{"dir", "--m", "P"}, def(func(o *Options) { o.Action, o.MoveTo = Move, "P" })},
 
 		// positional arguments that look like options
 		{[]string{"--", "-dir"}, def(func(o *Options) { o.Dir = "-dir" })},
@@ -94,6 +100,9 @@ func TestParseArgsErrors(t *testing.T) {
 		{[]string{"a", "-m", "-v"}, "argument -m/--move: expected one argument"},
 		{[]string{"a", "-a", "x"}, "argument -a/--age: invalid int value: 'x'"},
 		{[]string{"a", "-a", "1.5"}, "argument -a/--age: invalid int value: '1.5'"},
+		{[]string{"a", "-k", "-1"}, "argument -k/--keep-min: invalid non-negative int value: '-1'"},
+		{[]string{"a", "--keep-min", "x"}, "argument -k/--keep-min: invalid non-negative int value: 'x'"},
+		{[]string{"a", "-k"}, "argument -k/--keep-min: expected one argument"},
 		{[]string{"a", "--delete=yes"}, "argument -d/--delete: ignored explicit argument 'yes'"},
 		{[]string{"a", "-v", "-q"}, "argument -q/--quiet: not allowed with argument -v/--verbose"},
 		{[]string{"a", "-qv"}, "argument -v/--verbose: not allowed with argument -q/--quiet"},
